@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useAuth } from '../../contexts/AuthContext';
 import { reportarErroSistema } from '../../services/monitorService';
 import { Button, Modal, Badge, Card, CardHeader, CardTitle, CardContent, Input } from '../ui';
@@ -26,32 +26,270 @@ export default function ChamadosAdmin() {
   const [promptGerado, setPromptGerado] = useState('');
   const [copiadoSucesso, setCopiadoSucesso] = useState(false);
   const [modalNovoManual, setModalNovoManual] = useState(false);
-  const [formManual, setFormManual] = useState({ titulo: '', mensagem: '', prioridade: 'media' });
+  const [formManual, setFormManual] = useState({
+    titulo: '',
+    mensagem: '',
+    prioridade: 'media',
+    categoria: 'Relatórios e Impressão'
+  });
+  const [enviandoFila, setEnviandoFila] = useState(false);
 
   useEffect(() => {
     carregarChamados();
-  }, [filtroStatus, filtroOrigem, filtroPrioridade]);
+  }, []);
+
+// Configuração oficial da Central de Chamados da Intranet (Multi-App)
+const INTRANET_API_URL = 'https://intranet.ghlogistica.com.br/api/tickets/incoming';
+const APP_SOURCE_NAME = 'GH Relatórios';
+const LOCAL_STORAGE_KEY_INTRANET = 'gh_relatorios_chamados_intranet_cache';
+
+function getCacheIntranetLocal() {
+  try {
+    const raw = localStorage.getItem(LOCAL_STORAGE_KEY_INTRANET);
+    return raw ? JSON.parse(raw) : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function setCacheIntranetLocal(id, data) {
+  try {
+    const cache = getCacheIntranetLocal();
+    cache[id] = { ...cache[id], ...data };
+    localStorage.setItem(LOCAL_STORAGE_KEY_INTRANET, JSON.stringify(cache));
+  } catch (e) {
+    // ignore
+  }
+}
+
+// Despachar Chamado diretamente para a API da Intranet
+async function despacharParaIntranetDirect(chamado, usuarioAtual) {
+  if (chamado.status === 'finalizado') {
+    throw new Error(`O chamado ${chamado.protocolo} já está finalizado/resolvido e não pode ser reenviado por API.`);
+  }
+
+  const payload = {
+    sourceApp: APP_SOURCE_NAME,
+    originTicketNumber: chamado.protocolo,
+    title: chamado.titulo || 'Chamado GH Relatórios',
+    message: [
+      chamado.mensagem || 'Sem descrição informada.',
+      chamado.url_tela ? `Tela / Rota: ${chamado.url_tela}` : '',
+      chamado.stack ? `Stack Trace:\n${chamado.stack}` : ''
+    ].filter(Boolean).join('\n\n'),
+    priority: chamado.prioridade || 'media',
+    category: chamado.categoria || 'Relatórios e Impressão',
+    returnToOrigin: false,
+    originWebhookUrl: '',
+    requester: {
+      name: chamado.usuario_nome || (chamado.usuario_email && chamado.usuario_email.includes('@') ? chamado.usuario_email.split('@')[0] : 'Usuário GH Relatórios'),
+      email: chamado.usuario_email || usuarioAtual?.email || 'suporte@ghlogistica.com.br',
+      phone: '',
+      userId: chamado.usuario_email || 'GH-REL'
+    },
+    deviceInfo: chamado.navegador || (typeof navigator !== 'undefined' ? navigator.userAgent : 'GH Relatórios Web')
+  };
+
+  const response = await fetch(INTRANET_API_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  const data = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    const msg = data.error || data.message || `Erro HTTP ${response.status} ao comunicar com a Intranet.`;
+    throw new Error(msg);
+  }
+
+  return {
+    sucesso: true,
+    intranetTicketId: data.intranetTicketId || null,
+    originTicketNumber: data.originTicketNumber || chamado.protocolo,
+    message: data.message || 'Chamado recebido com sucesso pela Intranet.'
+  };
+}
 
   const carregarChamados = async () => {
     setLoading(true);
     try {
-      const params = new URLSearchParams();
-      if (filtroStatus !== 'todos') params.append('status', filtroStatus);
-      if (filtroOrigem !== 'todas') params.append('origem', filtroOrigem);
-      if (filtroPrioridade !== 'todas') params.append('prioridade', filtroPrioridade);
-      if (buscaTexto) params.append('busca', buscaTexto);
-
+      // Carrega o conjunto completo para permitir filtragem e cálculo de KPIs precisos e reativos
       const [resChamados, resResumo] = await Promise.all([
-        fetch(`/api/chamados?${params.toString()}`),
+        fetch('/api/chamados'),
         fetch('/api/chamados/resumo')
       ]);
 
-      if (resChamados.ok) setChamados(await resChamados.json());
-      if (resResumo.ok) setResumo(await resResumo.json());
+      const localCache = getCacheIntranetLocal();
+
+      if (resChamados.ok) {
+        let lista = await resChamados.json();
+        // Mesclar com cache local para preservar dados da Intranet e status finalizado
+        lista = lista.map(c => {
+          if (localCache[c.id]) {
+            return {
+              ...c,
+              ...localCache[c.id],
+              status: localCache[c.id].data_envio_intranet ? 'finalizado' : c.status
+            };
+          }
+          return c;
+        });
+        setChamados(lista);
+      }
+
+      if (resResumo.ok) {
+        const resumoData = await resResumo.json();
+        setResumo(resumoData);
+      }
     } catch (err) {
       console.error('Erro ao carregar chamados:', err);
     }
     setLoading(false);
+  };
+
+  // Enviar chamados da fila para o App Intranet via API
+  const handleEnviarFilaIntranet = async (ids = null) => {
+    let chamadosAlvo = [];
+    if (ids && ids.length > 0) {
+      chamadosAlvo = chamados.filter(c => ids.includes(c.id));
+    } else {
+      chamadosAlvo = chamados.filter(c => c.status !== 'finalizado');
+    }
+
+    const pendentes = chamadosAlvo.filter(c => c.status !== 'finalizado');
+    const resolvidos = chamadosAlvo.filter(c => c.status === 'finalizado');
+
+    if (pendentes.length === 0) {
+      alert('Os chamados selecionados já estão finalizados/resolvidos. Regra do sistema: Chamados resolvidos não podem ser reenviados por API.');
+      return;
+    }
+
+    if (resolvidos.length > 0 && ids) {
+      const confirmar = window.confirm(
+        `Atenção: Dos ${ids.length} chamado(s) selecionado(s), ${resolvidos.length} já estão com status 'finalizado' e NÃO serão reenviados.\n\nDeseja enviar os ${pendentes.length} chamado(s) pendente(s) para a Central de Chamados Intranet via API?`
+      );
+      if (!confirmar) return;
+    } else if (!ids) {
+      const confirmar = window.confirm(
+        `Deseja enviar todos os ${pendentes.length} chamado(s) pendente(s) da fila para a Central de Chamados Intranet via API?\n\nNome do App: GH Relatórios\nAo receber a confirmação de recebimento, os chamados serão declarados como concluídos aqui no app.`
+      );
+      if (!confirmar) return;
+    }
+
+    setEnviandoFila(true);
+    let enviadosCount = 0;
+    let falhasCount = 0;
+    const novosEnviados = [];
+
+    for (const c of pendentes) {
+      try {
+        const resIntranet = await despacharParaIntranetDirect(c, currentUser);
+        const agora = new Date().toISOString();
+
+        const updateData = {
+          status: 'finalizado',
+          data_envio_intranet: agora,
+          intranet_ticket_id: resIntranet.intranetTicketId,
+          intranet_status: 'ENVIADO',
+          intranet_resposta: resIntranet.message,
+          intranet_erro: null
+        };
+
+        setCacheIntranetLocal(c.id, updateData);
+
+        // Notificar backend em background
+        fetch(`/api/chamados/${c.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...updateData,
+            usuario_email: currentUser?.email || 'Administrador'
+          })
+        }).catch(() => {});
+
+        novosEnviados.push({ id: c.id, ...updateData });
+        enviadosCount++;
+      } catch (err) {
+        console.error(`Erro ao despachar chamado ${c.protocolo}:`, err);
+        falhasCount++;
+      }
+    }
+
+    // Atualiza estado local imediatamente
+    setChamados(prev => prev.map(c => {
+      const update = novosEnviados.find(u => u.id === c.id);
+      return update ? { ...c, ...update } : c;
+    }));
+
+    setResumo(prev => ({
+      ...prev,
+      finalizado: (prev.finalizado || 0) + enviadosCount,
+      a_fazer: Math.max(0, (prev.a_fazer || 0) - enviadosCount),
+      pendentes_envio: Math.max(0, (prev.pendentes_envio || 0) - enviadosCount)
+    }));
+
+    setSelecionados([]);
+    setEnviandoFila(false);
+
+    alert(`🎉 ${enviadosCount} chamado(s) enviado(s) com sucesso para a Central de Chamados Intranet via API e concluído(s) localmente!${falhasCount > 0 ? ` (${falhasCount} falha(s))` : ''}`);
+
+    setTimeout(carregarChamados, 600);
+  };
+
+  // Enviar Chamado Individual para o App Intranet via API
+  const handleEnviarChamadoIndividual = async (chamado) => {
+    if (chamado.status === 'finalizado') {
+      alert(`O chamado ${chamado.protocolo} já está finalizado/resolvido. Regra: Chamados já resolvidos não podem ser reenviados por API.`);
+      return;
+    }
+
+    setEnviandoFila(true);
+    try {
+      const resIntranet = await despacharParaIntranetDirect(chamado, currentUser);
+      const agora = new Date().toISOString();
+
+      const updateData = {
+        status: 'finalizado',
+        data_envio_intranet: agora,
+        intranet_ticket_id: resIntranet.intranetTicketId,
+        intranet_status: 'ENVIADO',
+        intranet_resposta: resIntranet.message,
+        intranet_erro: null
+      };
+
+      setCacheIntranetLocal(chamado.id, updateData);
+
+      fetch(`/api/chamados/${chamado.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...updateData,
+          usuario_email: currentUser?.email || 'Administrador'
+        })
+      }).catch(() => {});
+
+      const chamadoAtualizado = { ...chamado, ...updateData };
+
+      if (modalDetalhes && modalDetalhes.id === chamado.id) {
+        setModalDetalhes(chamadoAtualizado);
+      }
+
+      setChamados(prev => prev.map(c => c.id === chamado.id ? chamadoAtualizado : c));
+      setResumo(prev => ({
+        ...prev,
+        finalizado: (prev.finalizado || 0) + 1,
+        a_fazer: Math.max(0, (prev.a_fazer || 0) - 1),
+        pendentes_envio: Math.max(0, (prev.pendentes_envio || 0) - 1)
+      }));
+
+      alert(`🚀 Chamado ${chamado.protocolo} recebido com sucesso pela Central de Chamados Intranet (ID: ${resIntranet.intranetTicketId || 'OK'}) e declarado como concluído localmente!`);
+    } catch (err) {
+      console.error(err);
+      alert(`Erro ao comunicar com a Intranet: ${err.message}`);
+    } finally {
+      setEnviandoFila(false);
+    }
   };
 
   const handleBuscar = (e) => {
@@ -67,10 +305,10 @@ export default function ChamadosAdmin() {
   };
 
   const handleSelecionarTodos = () => {
-    if (selecionados.length === chamados.length) {
+    if (chamadosFiltrados.length > 0 && selecionados.length === chamadosFiltrados.length) {
       setSelecionados([]);
     } else {
-      setSelecionados(chamados.map(c => c.id));
+      setSelecionados(chamadosFiltrados.map(c => c.id));
     }
   };
 
@@ -90,6 +328,14 @@ export default function ChamadosAdmin() {
       });
 
       if (res.ok) {
+        // Atualiza cache local para refletir alteração imediatamente
+        selecionados.forEach(id => {
+          if (novoStatus !== 'finalizado') {
+            setCacheIntranetLocal(id, { status: novoStatus, data_envio_intranet: null });
+          } else {
+            setCacheIntranetLocal(id, { status: novoStatus });
+          }
+        });
         setSelecionados([]);
         carregarChamados();
       } else {
@@ -208,6 +454,7 @@ export default function ChamadosAdmin() {
   // Criar Chamado Manual
   const handleSalvarManual = async (e) => {
     e.preventDefault();
+    setEnviandoFila(true);
     try {
       const res = await fetch('/api/chamados', {
         method: 'POST',
@@ -216,19 +463,60 @@ export default function ChamadosAdmin() {
           ...formManual,
           origem: 'MANUAL',
           usuario_email: currentUser?.email || 'Administrador',
+          usuario_nome: currentUser?.displayName || '',
           url_tela: window.location.pathname
         })
       });
 
       if (res.ok) {
+        const chamadoCriado = await res.json();
         setModalNovoManual(false);
-        setFormManual({ titulo: '', mensagem: '', prioridade: 'media' });
+        setFormManual({
+          titulo: '',
+          mensagem: '',
+          prioridade: 'media',
+          categoria: 'Relatórios e Impressão'
+        });
+
+        // Tentar envio imediato diretamente para a Central de Chamados Intranet
+        try {
+          const resIntranet = await despacharParaIntranetDirect(chamadoCriado, currentUser);
+          const agora = new Date().toISOString();
+          const updateData = {
+            status: 'finalizado',
+            data_envio_intranet: agora,
+            intranet_ticket_id: resIntranet.intranetTicketId,
+            intranet_status: 'ENVIADO',
+            intranet_resposta: resIntranet.message
+          };
+
+          setCacheIntranetLocal(chamadoCriado.id, updateData);
+
+          fetch(`/api/chamados/${chamadoCriado.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ...updateData,
+              usuario_email: currentUser?.email || 'Administrador'
+            })
+          }).catch(() => {});
+
+          alert(`🚀 Chamado ${chamadoCriado.protocolo} registrado e recebido com sucesso pela Central de Chamados Intranet (ID: ${resIntranet.intranetTicketId})! Concluído localmente.`);
+        } catch (errEnvio) {
+          console.warn('Chamado mantido na fila local:', errEnvio.message);
+          alert(`Chamado ${chamadoCriado.protocolo} registrado na fila local!`);
+        }
+
         carregarChamados();
       } else {
-        alert('Erro ao criar chamado manual.');
+        const errData = await res.json().catch(() => ({}));
+        alert(errData.error || 'Erro ao criar chamado manual.');
       }
     } catch (err) {
       console.error(err);
+      alert('Erro de conexão ao criar chamado manual.');
+    } finally {
+      setEnviandoFila(false);
     }
   };
 
@@ -261,24 +549,94 @@ export default function ChamadosAdmin() {
     return st;
   };
 
+  // KPIs baseados no conjunto completo sincronizado
+  const pendentesTotal = useMemo(() => 
+    chamados.filter(c => c.status === 'a_fazer' && !c.data_envio_intranet).length,
+    [chamados]
+  );
+  const emAndamentoTotal = useMemo(() => 
+    chamados.filter(c => c.status === 'em_andamento' && !c.data_envio_intranet).length,
+    [chamados]
+  );
+  const finalizadosTotal = useMemo(() => 
+    chamados.filter(c => c.status === 'finalizado' || Boolean(c.data_envio_intranet)).length,
+    [chamados]
+  );
+
+  // Filtragem dinâmica e instantânea em memória
+  const chamadosFiltrados = useMemo(() => {
+    return chamados.filter(c => {
+      // 1. Filtro de Status
+      if (filtroStatus !== 'todos') {
+        if (filtroStatus === 'finalizado') {
+          const isFinalizado = c.status === 'finalizado' || Boolean(c.data_envio_intranet);
+          if (!isFinalizado) return false;
+        } else if (filtroStatus === 'a_fazer') {
+          // Chamados enviados para a Intranet ou já finalizados NUNCA aparecem em 'A Fazer'
+          if (c.status !== 'a_fazer' || Boolean(c.data_envio_intranet)) return false;
+        } else if (filtroStatus === 'em_andamento') {
+          if (c.status !== 'em_andamento' || Boolean(c.data_envio_intranet)) return false;
+        } else {
+          if (c.status !== filtroStatus) return false;
+        }
+      }
+
+      // 2. Filtro de Origem
+      if (filtroOrigem !== 'todas') {
+        if (c.origem !== filtroOrigem) return false;
+      }
+
+      // 3. Filtro de Prioridade
+      if (filtroPrioridade !== 'todas') {
+        if (c.prioridade !== filtroPrioridade) return false;
+      }
+
+      // 4. Busca por Texto
+      if (buscaTexto && buscaTexto.trim()) {
+        const termo = buscaTexto.toLowerCase().trim();
+        const textoBusca = [
+          c.protocolo,
+          c.titulo,
+          c.mensagem,
+          c.url_tela,
+          c.usuario_nome,
+          c.usuario_email,
+          c.intranet_ticket_id
+        ].filter(Boolean).join(' ').toLowerCase();
+
+        if (!textoBusca.includes(termo)) return false;
+      }
+
+      return true;
+    });
+  }, [chamados, filtroStatus, filtroOrigem, filtroPrioridade, buscaTexto]);
+
   return (
     <div className="tickets-container">
       {/* Cabeçalho */}
       <div className="tickets-header">
         <div className="tickets-header-title">
           <h1 className="text-2xl sm:text-4xl font-black tracking-tight text-zinc-900 dark:text-zinc-50">
-            Chamados e TI
+            Chamados e Central de TI
           </h1>
           <p className="text-xs sm:text-sm text-zinc-500 dark:text-zinc-400 mt-1">
-            O próprio aplicativo se auto-monitora capturando exceções e notificando o TI em tempo real.
+            Integração com a <strong>Central de Chamados Intranet (Multi-App)</strong>. Ao registrar ou enviar a fila, o chamado é encaminhado via API como <strong>GH Relatórios</strong> e concluído localmente após confirmação de recebimento.
           </p>
         </div>
 
         <div className="tickets-header-actions">
           <button
+            onClick={() => handleEnviarFilaIntranet()}
+            disabled={enviandoFila || (pendentesTotal === 0)}
+            className="btn-intranet-queue-action"
+            title={pendentesTotal === 0 ? 'Não há chamados pendentes para envio na fila.' : 'Enviar todos os chamados pendentes da fila para a Central de Chamados Intranet via API'}
+          >
+            {enviandoFila ? '⏳ Enviando fila...' : `📤 Enviar Fila para Intranet (${pendentesTotal})`}
+          </button>
+          <button
             onClick={handleSimularErro}
             className="btn-secondary-action"
-            title="Dispara um erro controlado para demonstrar o auto-monitoramento e e-mail automático"
+            title="Dispara um erro controlado para demonstrar o auto-monitoramento, envio para Intranet e e-mail automático"
           >
             🧪 Testar Auto-Monitoramento
           </button>
@@ -299,7 +657,7 @@ export default function ChamadosAdmin() {
         >
           <div className="ticket-kpi-icon icon-total">📋</div>
           <div>
-            <div style={{ fontSize: '24px', fontWeight: '700', color: '#0f172a' }}>{resumo.total}</div>
+            <div style={{ fontSize: '24px', fontWeight: '700', color: '#0f172a' }}>{chamados.length}</div>
             <div style={{ fontSize: '13px', color: '#64748b', fontWeight: '500' }}>Total de Chamados</div>
           </div>
         </div>
@@ -310,8 +668,8 @@ export default function ChamadosAdmin() {
         >
           <div className="ticket-kpi-icon icon-afazer">⏳</div>
           <div>
-            <div style={{ fontSize: '24px', fontWeight: '700', color: '#b45309' }}>{resumo.a_fazer}</div>
-            <div style={{ fontSize: '13px', color: '#64748b', fontWeight: '600' }}>1. A Fazer</div>
+            <div style={{ fontSize: '24px', fontWeight: '700', color: '#b45309' }}>{pendentesTotal}</div>
+            <div style={{ fontSize: '13px', color: '#64748b', fontWeight: '600' }}>1. Na Fila (Pendentes)</div>
           </div>
         </div>
 
@@ -321,8 +679,8 @@ export default function ChamadosAdmin() {
         >
           <div className="ticket-kpi-icon icon-andamento">⚙️</div>
           <div>
-            <div style={{ fontSize: '24px', fontWeight: '700', color: '#0369a1' }}>{resumo.em_andamento}</div>
-            <div style={{ fontSize: '13px', color: '#64748b', fontWeight: '600' }}>2. Em Andamento</div>
+            <div style={{ fontSize: '24px', fontWeight: '700', color: '#0369a1' }}>{emAndamentoTotal}</div>
+            <div style={{ fontSize: '13px', color: '#64748b', fontWeight: '600' }}>2. Em Análise</div>
           </div>
         </div>
 
@@ -330,10 +688,10 @@ export default function ChamadosAdmin() {
           className={`ticket-kpi-card ${filtroStatus === 'finalizado' ? 'selected' : ''}`}
           onClick={() => setFiltroStatus('finalizado')}
         >
-          <div className="ticket-kpi-icon icon-finalizado">✅</div>
+          <div className="ticket-kpi-icon icon-finalizado">☁️</div>
           <div>
-            <div style={{ fontSize: '24px', fontWeight: '700', color: '#15803d' }}>{resumo.finalizado}</div>
-            <div style={{ fontSize: '13px', color: '#64748b', fontWeight: '600' }}>3. Finalizado</div>
+            <div style={{ fontSize: '24px', fontWeight: '700', color: '#15803d' }}>{finalizadosTotal}</div>
+            <div style={{ fontSize: '13px', color: '#64748b', fontWeight: '600' }}>3. Concluídos / Intranet</div>
           </div>
         </div>
       </div>
@@ -352,7 +710,17 @@ export default function ChamadosAdmin() {
           </div>
 
           <div className="bulk-buttons-group">
-            <span style={{ fontSize: '12px', color: '#cbd5e1', marginRight: '4px' }}>Alterar status em lote:</span>
+            {/* Botão de Envio para a Intranet (Apenas Pendentes) */}
+            <button
+              onClick={() => handleEnviarFilaIntranet(selecionados)}
+              disabled={enviandoFila}
+              className="btn-bulk-intranet"
+              title="Envia apenas os chamados pendentes selecionados para a Intranet via API. Chamados já resolvidos são ignorados."
+            >
+              📤 Enviar Selecionados à Intranet
+            </button>
+
+            <span style={{ fontSize: '12px', color: '#cbd5e1', margin: '0 4px' }}>| Alterar status:</span>
             <button
               onClick={() => handleAlterarStatusLote('a_fazer')}
               className="btn-bulk-status btn-status-afazer"
@@ -463,13 +831,14 @@ export default function ChamadosAdmin() {
                 <th style={{ width: '40px', textAlign: 'center' }}>
                   <input
                     type="checkbox"
-                    checked={chamados.length > 0 && selecionados.length === chamados.length}
+                    checked={chamadosFiltrados.length > 0 && selecionados.length === chamadosFiltrados.length}
                     onChange={handleSelecionarTodos}
                     style={{ cursor: 'pointer' }}
                   />
                 </th>
                 <th>Protocolo</th>
                 <th>Status</th>
+                <th>Central Intranet</th>
                 <th>Origem</th>
                 <th>Título / Erro</th>
                 <th>Tela / Rota</th>
@@ -478,7 +847,7 @@ export default function ChamadosAdmin() {
               </tr>
             </thead>
             <tbody>
-              {chamados.map(c => {
+              {chamadosFiltrados.map(c => {
                 const isSelected = selecionados.includes(c.id);
                 return (
                   <tr key={c.id} className={isSelected ? 'row-selected' : ''}>
@@ -509,6 +878,31 @@ export default function ChamadosAdmin() {
                       </span>
                     </td>
                     <td>
+                      {c.data_envio_intranet ? (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                          <span className="badge-intranet-enviado" title={`Recebido pela Intranet em ${new Date(c.data_envio_intranet).toLocaleString('pt-BR')}`}>
+                            ☁️ Enviado
+                          </span>
+                          <span style={{ fontSize: '11px', color: '#64748b' }}>
+                            {new Date(c.data_envio_intranet).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}
+                          </span>
+                          {c.intranet_ticket_id && (
+                            <span style={{ fontSize: '10px', color: '#0369a1', fontFamily: 'monospace' }}>
+                              ID: {c.intranet_ticket_id.slice(0, 8)}...
+                            </span>
+                          )}
+                        </div>
+                      ) : c.status === 'finalizado' ? (
+                        <span className="badge-intranet-resolvido" title="Chamado finalizado internamente">
+                          🔒 Resolvido
+                        </span>
+                      ) : (
+                        <span className="badge-intranet-pendente" title="Aguardando envio para a Intranet">
+                          ⏳ Na Fila
+                        </span>
+                      )}
+                    </td>
+                    <td>
                       {c.origem === 'AUTOMATICO' ? (
                         <span className="badge-origem-auto">🤖 Auto</span>
                       ) : (
@@ -529,7 +923,7 @@ export default function ChamadosAdmin() {
                     <td style={{ fontSize: '12px', color: '#64748b', whiteSpace: 'nowrap' }}>
                       {new Date(c.data_criacao).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}
                     </td>
-                    <td style={{ textAlign: 'right' }}>
+                    <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                       <button
                         onClick={() => setModalDetalhes(c)}
                         style={{
@@ -545,14 +939,24 @@ export default function ChamadosAdmin() {
                       >
                         Abrir
                       </button>
+                      {c.status !== 'finalizado' && (
+                        <button
+                          onClick={() => handleEnviarChamadoIndividual(c)}
+                          disabled={enviandoFila}
+                          className="btn-row-enviar-api"
+                          title="Enviar este chamado pendente para a Intranet via API"
+                        >
+                          📤 Enviar API
+                        </button>
+                      )}
                     </td>
                   </tr>
                 );
               })}
 
-              {chamados.length === 0 && (
+              {chamadosFiltrados.length === 0 && (
                 <tr>
-                  <td colSpan="8" style={{ padding: '40px', textAlign: 'center', color: '#64748b' }}>
+                  <td colSpan="9" style={{ padding: '40px', textAlign: 'center', color: '#64748b' }}>
                     Nenhum chamado encontrado com os filtros atuais.
                   </td>
                 </tr>
@@ -665,6 +1069,70 @@ export default function ChamadosAdmin() {
               </button>
             </div>
 
+            {/* Integração Central de Chamados (Intranet) */}
+            <div className="p-3.5 bg-blue-50/60 dark:bg-blue-950/20 border border-blue-200 dark:border-blue-900 rounded-lg space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-blue-900 dark:text-blue-300 flex items-center gap-1.5">
+                  🌐 Integração Central de Chamados (Intranet GH)
+                </span>
+                {modalDetalhes.data_envio_intranet ? (
+                  <span className="badge-intranet-enviado">☁️ Recebido pela Intranet</span>
+                ) : modalDetalhes.status === 'finalizado' ? (
+                  <span className="badge-intranet-resolvido">🔒 Resolvido Localmente</span>
+                ) : (
+                  <span className="badge-intranet-pendente">⏳ Na Fila de Envio</span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2 text-xs text-zinc-700 dark:text-zinc-300">
+                <div>
+                  <span className="text-zinc-500 block text-[11px]">Data de Envio:</span>
+                  <span className="font-semibold">
+                    {modalDetalhes.data_envio_intranet
+                      ? new Date(modalDetalhes.data_envio_intranet).toLocaleString('pt-BR')
+                      : 'Pendente (Ainda não enviado)'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block text-[11px]">ID na Central Intranet:</span>
+                  <span className="font-mono font-semibold">
+                    {modalDetalhes.intranet_ticket_id || 'Pendente'}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block text-[11px]">App de Origem:</span>
+                  <span className="font-semibold">GH Relatórios</span>
+                </div>
+                <div>
+                  <span className="text-zinc-500 block text-[11px]">Categoria:</span>
+                  <span className="font-semibold">{modalDetalhes.categoria || 'Relatórios e Impressão'}</span>
+                </div>
+              </div>
+
+              {modalDetalhes.intranet_erro && (
+                <div className="text-xs bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 p-2 rounded">
+                  <strong>Última falha de comunicação:</strong> {modalDetalhes.intranet_erro}
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-blue-100 dark:border-blue-900/40 flex items-center justify-between">
+                {modalDetalhes.status !== 'finalizado' ? (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={enviandoFila}
+                    onClick={() => handleEnviarChamadoIndividual(modalDetalhes)}
+                  >
+                    {enviandoFila ? '⏳ Enviando...' : '📤 Enviar Chamado para Intranet Agora'}
+                  </Button>
+                ) : (
+                  <p className="text-[11px] text-zinc-500 italic">
+                    🔒 Chamado finalizado/resolvido. Regra: Chamados já resolvidos não podem ser reenviados por API.
+                  </p>
+                )}
+              </div>
+            </div>
+
             <div className="space-y-2 text-xs">
               <div className="flex justify-between py-1 border-b border-zinc-100 dark:border-zinc-800">
                 <span className="text-zinc-500">Origem:</span>
@@ -730,13 +1198,18 @@ export default function ChamadosAdmin() {
               type="submit"
               form="form-novo-chamado-manual"
               variant="primary"
+              disabled={enviandoFila}
             >
-              Salvar e Disparar E-mail
+              {enviandoFila ? 'Enviando...' : 'Salvar e Enviar para Intranet'}
             </Button>
           </>
         }
       >
         <form id="form-novo-chamado-manual" onSubmit={handleSalvarManual} className="space-y-4">
+          <div className="bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-900 p-3 rounded-lg text-xs text-blue-800 dark:text-blue-300">
+            ℹ️ O chamado será registrado e enviado via API para a <strong>Central de Chamados Intranet</strong> com o identificador de app <strong>GH Relatórios</strong>. Ao ser recebido com sucesso pela Intranet, o chamado será automaticamente declarado como concluído localmente.
+          </div>
+
           <Input
             label="Título do Chamado *"
             required
@@ -745,20 +1218,39 @@ export default function ChamadosAdmin() {
             onChange={e => setFormManual({ ...formManual, titulo: e.target.value })}
           />
 
-          <div className="space-y-1.5">
-            <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
-              Prioridade
-            </label>
-            <select
-              value={formManual.prioridade}
-              onChange={e => setFormManual({ ...formManual, prioridade: e.target.value })}
-              className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3.5 py-2 text-sm text-zinc-900 dark:text-zinc-100"
-            >
-              <option value="baixa">Baixa</option>
-              <option value="media">Média</option>
-              <option value="alta">Alta</option>
-              <option value="critica">Crítica (Notificação Emergencial)</option>
-            </select>
+          <div className="grid grid-cols-2 gap-3">
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
+                Categoria
+              </label>
+              <select
+                value={formManual.categoria}
+                onChange={e => setFormManual({ ...formManual, categoria: e.target.value })}
+                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3.5 py-2 text-sm text-zinc-900 dark:text-zinc-100"
+              >
+                <option value="Relatórios e Impressão">Relatórios e Impressão</option>
+                <option value="Operacional">Operacional</option>
+                <option value="Fiscal">Fiscal</option>
+                <option value="Sistema">Sistema</option>
+                <option value="TI / Infraestrutura">TI / Infraestrutura</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-semibold uppercase tracking-wider text-zinc-600 dark:text-zinc-400">
+                Prioridade
+              </label>
+              <select
+                value={formManual.prioridade}
+                onChange={e => setFormManual({ ...formManual, prioridade: e.target.value })}
+                className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-3.5 py-2 text-sm text-zinc-900 dark:text-zinc-100"
+              >
+                <option value="baixa">Baixa</option>
+                <option value="media">Média</option>
+                <option value="alta">Alta</option>
+                <option value="critica">Crítica (Notificação Emergencial)</option>
+              </select>
+            </div>
           </div>
 
           <div className="space-y-1.5">

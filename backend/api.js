@@ -1030,6 +1030,30 @@ router.post('/chamados/em-lote/excluir', async (req, res) => {
     }
 });
 
+// Enviar Chamados da Fila para o App Intranet via API (POST)
+router.post('/chamados/enviar-fila-intranet', async (req, res) => {
+    try {
+        const { ids, usuario_email } = req.body;
+        const resultado = await ticketService.enviarFilaParaIntranet({ ids, usuario_email }, db);
+        res.json(resultado);
+    } catch (error) {
+        console.error('Erro ao enviar chamados para a Intranet:', error);
+        res.status(400).json({ error: error.message });
+    }
+});
+
+// Enviar Chamado Individual para o App Intranet via API (POST)
+router.post('/chamados/:id/enviar-intranet', async (req, res) => {
+    try {
+        const usuarioEmail = req.body.usuario_email || req.query.usuario_email || '';
+        const chamado = await ticketService.enviarChamadoIndividualParaIntranet(req.params.id, usuarioEmail, db);
+        res.json(chamado);
+    } catch (error) {
+        console.error('Erro ao enviar chamado individual para a Intranet:', error);
+        res.status(400).json({ error: error.message });
+    }
+});
+
 // ==========================================
 // --- ROTAS DE CONFIGURAÇÃO DE E-MAILS ---
 // ==========================================

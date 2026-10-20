@@ -40,8 +40,74 @@ function gerarProtocolo(contador = 1) {
     return `CHM-${ano}${mes}${dia}-${randomSuffix}`;
 }
 
+// Configuração da API de Chamados da Intranet GH (Multi-App)
+const INTRANET_API_URL = process.env.INTRANET_API_URL || 'https://intranet.ghlogistica.com.br/api/tickets/incoming';
+const SOURCE_APP_NAME = 'GH Relatórios';
+
 // Status válidos permitidos (conforme especificação)
 const STATUS_VALIDOS = ['a_fazer', 'em_andamento', 'finalizado'];
+
+// Enviar Chamado para o App Intranet via API
+async function despacharParaIntranet(chamado) {
+    // Regra estrita: O que estiver como resolvido não permitir enviar por api
+    if (chamado.status === 'finalizado') {
+        throw new Error(`O chamado ${chamado.protocolo} já está com status 'finalizado' (resolvido) e não pode ser reenviado para a API.`);
+    }
+
+    const payload = {
+        sourceApp: SOURCE_APP_NAME,
+        originTicketNumber: chamado.protocolo,
+        title: chamado.titulo || 'Chamado GH Relatórios',
+        message: [
+            chamado.mensagem || 'Sem descrição informada.',
+            chamado.url_tela ? `Tela / Rota: ${chamado.url_tela}` : '',
+            chamado.stack ? `Stack Trace:\n${chamado.stack}` : ''
+        ].filter(Boolean).join('\n\n'),
+        priority: chamado.prioridade || 'media',
+        category: chamado.categoria || 'Relatórios e Impressão',
+        returnToOrigin: false,
+        originWebhookUrl: '',
+        requester: {
+            name: chamado.usuario_nome || (chamado.usuario_email && chamado.usuario_email.includes('@') ? chamado.usuario_email.split('@')[0] : 'Usuário GH Relatórios'),
+            email: chamado.usuario_email || 'suporte@ghlogistica.com.br',
+            phone: chamado.usuario_telefone || '',
+            userId: chamado.usuario_id || chamado.usuario_email || 'GH-REL'
+        },
+        deviceInfo: chamado.navegador || 'Web Browser / GH Relatórios'
+    };
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 15000);
+
+    try {
+        const response = await fetch(INTRANET_API_URL, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'User-Agent': 'GH-Relatorios-Client/1.0'
+            },
+            body: JSON.stringify(payload),
+            signal: controller.signal
+        });
+
+        const data = await response.json().catch(() => ({}));
+
+        if (!response.ok) {
+            const erroMsg = data.error || data.message || `Erro HTTP ${response.status} ao comunicar com a Intranet.`;
+            throw new Error(erroMsg);
+        }
+
+        return {
+            sucesso: true,
+            intranetTicketId: data.intranetTicketId || null,
+            originTicketNumber: data.originTicketNumber || chamado.protocolo,
+            message: data.message || 'Chamado recebido com sucesso pela Intranet.',
+            data
+        };
+    } finally {
+        clearTimeout(timeout);
+    }
+}
 
 // Criar Chamado (Automático ou Manual)
 async function criarChamado(dados, db = null) {
@@ -68,7 +134,6 @@ async function criarChamado(dados, db = null) {
         }
     }
 
-    const statusInicial = STATUS_VALIDOS.includes(dados.status) ? dados.status : 'a_fazer';
     const protocolo = dados.protocolo || gerarProtocolo(todos.length + 1);
 
     const novoChamado = {
@@ -79,17 +144,44 @@ async function criarChamado(dados, db = null) {
         stack: dados.stack || '',
         origem: dados.origem || 'AUTOMATICO', // 'AUTOMATICO' ou 'MANUAL'
         tipo_erro: dados.tipo_erro || 'RUNTIME_JAVASCRIPT',
-        status: statusInicial, // 'a_fazer' | 'em_andamento' | 'finalizado'
+        categoria: dados.categoria || 'Relatórios e Impressão',
+        status: 'a_fazer', // Fila inicial
         prioridade: dados.prioridade || (dados.origem === 'AUTOMATICO' ? 'alta' : 'media'),
         usuario_email: dados.usuario_email || 'Não autenticado',
         usuario_nome: dados.usuario_nome || '',
+        usuario_id: dados.usuario_id || '',
+        usuario_telefone: dados.usuario_telefone || '',
         url_tela: dados.url_tela || '/',
         navegador: dados.navegador || '',
         ocorrencias: 1,
         observacoes: dados.observacoes || '',
         data_criacao: agora,
-        data_atualizacao: agora
+        data_atualizacao: agora,
+        data_envio_intranet: null,
+        intranet_ticket_id: null,
+        intranet_status: 'PENDENTE_ENVIO',
+        intranet_erro: null,
+        intranet_resposta: null
     };
+
+    // Tentar envio imediato por API para o app Intranet
+    try {
+        const resultadoEnvio = await despacharParaIntranet(novoChamado);
+        if (resultadoEnvio && resultadoEnvio.sucesso) {
+            novoChamado.data_envio_intranet = new Date().toISOString();
+            novoChamado.intranet_ticket_id = resultadoEnvio.intranetTicketId;
+            novoChamado.intranet_status = 'ENVIADO';
+            novoChamado.intranet_resposta = resultadoEnvio.message;
+            // Ao receber o ok do outro app como recebido, declara como concluído aqui no GH Relatórios:
+            novoChamado.status = 'finalizado';
+            console.log(`[ticketService] 🚀 Chamado ${novoChamado.protocolo} enviado com sucesso à Intranet (ID: ${novoChamado.intranet_ticket_id}) e concluído localmente.`);
+        }
+    } catch (errEnvio) {
+        console.warn(`[ticketService] ⚠️ Chamado ${novoChamado.protocolo} registrado na fila local (Aguardando envio para Intranet):`, errEnvio.message);
+        novoChamado.intranet_status = 'PENDENTE_ENVIO';
+        novoChamado.intranet_erro = errEnvio.message;
+        // Permanece como 'a_fazer' na fila local
+    }
 
     // Salvar local
     todos.unshift(novoChamado);
@@ -107,15 +199,22 @@ async function criarChamado(dados, db = null) {
 
     // 1. Auditoria
     try {
+        const descricaoAudit = novoChamado.data_envio_intranet
+            ? `Chamado ${novoChamado.protocolo} enviado à Central de Chamados Intranet (ID: ${novoChamado.intranet_ticket_id || 'N/A'}) e concluído localmente.`
+            : `Chamado ${novoChamado.protocolo} aberto e colocado na fila local (${novoChamado.origem}): ${novoChamado.titulo}`;
+
         await auditService.registrarAcao({
-            tipo_processo: 'ABERTURA_CHAMADO',
-            descricao: `Chamado ${novoChamado.protocolo} aberto (${novoChamado.origem}): ${novoChamado.titulo}`,
+            tipo_processo: novoChamado.data_envio_intranet ? 'ENVIO_CHAMADO_INTRANET' : 'ABERTURA_CHAMADO',
+            descricao: descricaoAudit,
             usuario_email: novoChamado.usuario_email,
             detalhes: {
                 protocolo: novoChamado.protocolo,
                 origem: novoChamado.origem,
                 prioridade: novoChamado.prioridade,
-                url_tela: novoChamado.url_tela
+                url_tela: novoChamado.url_tela,
+                data_envio_intranet: novoChamado.data_envio_intranet,
+                intranet_ticket_id: novoChamado.intranet_ticket_id,
+                intranet_status: novoChamado.intranet_status
             },
             status: 'sucesso'
         }, db);
@@ -160,7 +259,13 @@ async function listarChamados(filtros = {}, db = null) {
     let resultado = chamados;
 
     if (status && status !== 'todos') {
-        resultado = resultado.filter(c => c.status === status);
+        if (status === 'finalizado') {
+            resultado = resultado.filter(c => c.status === 'finalizado' || Boolean(c.data_envio_intranet));
+        } else if (status === 'a_fazer') {
+            resultado = resultado.filter(c => c.status === 'a_fazer' && !c.data_envio_intranet);
+        } else {
+            resultado = resultado.filter(c => c.status === status && !c.data_envio_intranet);
+        }
     }
 
     if (prioridade && prioridade !== 'todas') {
@@ -215,15 +320,23 @@ async function obterResumoChamados(db = null) {
     };
 
     chamados.forEach(c => {
-        if (c.status === 'a_fazer') resumo.a_fazer++;
-        else if (c.status === 'em_andamento') resumo.em_andamento++;
-        else if (c.status === 'finalizado') resumo.finalizado++;
+        const isFinalizado = c.status === 'finalizado' || Boolean(c.data_envio_intranet);
+        if (isFinalizado) {
+            resumo.finalizado++;
+        } else if (c.status === 'a_fazer') {
+            resumo.a_fazer++;
+        } else if (c.status === 'em_andamento') {
+            resumo.em_andamento++;
+        }
 
         if (c.origem === 'AUTOMATICO') resumo.automaticos++;
         else resumo.manuais++;
 
         if (c.prioridade === 'critica') resumo.criticos++;
     });
+
+    resumo.pendentes_envio = chamados.filter(c => c.status !== 'finalizado').length;
+    resumo.enviados_intranet = chamados.filter(c => Boolean(c.data_envio_intranet)).length;
 
     return resumo;
 }
@@ -233,15 +346,38 @@ async function atualizarChamado(id, dados, usuarioEmail = '', db = null) {
     const todos = readTicketsSafe();
     const index = todos.findIndex(c => c.id === id);
 
-    if (index === -1) {
+    let chamadoExistente = index !== -1 ? todos[index] : null;
+    let docRefFirestore = null;
+
+    if (!chamadoExistente && db) {
+        try {
+            const docRef = db.collection('chamados').doc(id);
+            const docSnap = await docRef.get();
+            if (docSnap.exists) {
+                chamadoExistente = { id: docSnap.id, ...docSnap.data() };
+                docRefFirestore = docRef;
+            } else {
+                const querySnap = await db.collection('chamados').where('id', '==', id).limit(1).get();
+                if (!querySnap.empty) {
+                    docRefFirestore = querySnap.docs[0].ref;
+                    chamadoExistente = { id: querySnap.docs[0].id, ...querySnap.docs[0].data() };
+                }
+            }
+        } catch (e) {
+            console.warn('[ticketService] Erro ao buscar chamado no Firestore:', e.message);
+        }
+    }
+
+    if (!chamadoExistente) {
         throw new Error('Chamado não encontrado');
     }
 
-    const statusAnterior = todos[index].status;
+    const statusAnterior = chamadoExistente.status;
+    const agora = new Date().toISOString();
     const atualizado = {
-        ...todos[index],
+        ...chamadoExistente,
         ...dados,
-        data_atualizacao: new Date().toISOString()
+        data_atualizacao: agora
     };
 
     // Validação de status
@@ -249,14 +385,20 @@ async function atualizarChamado(id, dados, usuarioEmail = '', db = null) {
         throw new Error(`Status inválido. Deve ser um de: ${STATUS_VALIDOS.join(', ')}`);
     }
 
-    todos[index] = atualizado;
-    writeTicketsSafe(todos);
+    if (index !== -1) {
+        todos[index] = atualizado;
+        writeTicketsSafe(todos);
+    }
 
     if (db) {
         try {
-            await db.collection('chamados').doc(id).set(atualizado, { merge: true });
+            if (docRefFirestore) {
+                await docRefFirestore.set(atualizado, { merge: true });
+            } else {
+                await db.collection('chamados').doc(id).set(atualizado, { merge: true });
+            }
         } catch (e) {
-            // ignore
+            console.warn('[ticketService] Erro ao salvar atualização no Firestore:', e.message);
         }
     }
 
@@ -264,7 +406,7 @@ async function atualizarChamado(id, dados, usuarioEmail = '', db = null) {
     if (dados.status && dados.status !== statusAnterior) {
         await auditService.registrarAcao({
             tipo_processo: 'ATUALIZACAO_CHAMADO',
-            descricao: `Status do chamado ${atualizado.protocolo} alterado de '${statusAnterior}' para '${dados.status}'`,
+            descricao: `Status do chamado ${atualizado.protocolo || id} alterado de '${statusAnterior}' para '${dados.status}'`,
             usuario_email: usuarioEmail || atualizado.usuario_email,
             detalhes: {
                 id,
@@ -318,10 +460,10 @@ async function alterarStatusEmLote(ids, novoStatus, usuarioEmail = '', db = null
             const batch = db.batch();
             for (const id of ids) {
                 const docRef = db.collection('chamados').doc(id);
-                batch.update(docRef, {
+                batch.set(docRef, {
                     status: novoStatus,
                     data_atualizacao: agora
-                });
+                }, { merge: true });
             }
             await batch.commit();
         } catch (e) {
@@ -423,6 +565,181 @@ async function excluirEmLote(ids, usuarioEmail = '', db = null) {
     return { success: true, quantidade_excluida: ids.length };
 }
 
+// Enviar Chamado Individual para a Intranet
+async function enviarChamadoIndividualParaIntranet(id, usuarioEmail = '', db = null) {
+    const todos = readTicketsSafe();
+    const index = todos.findIndex(c => c.id === id);
+
+    if (index === -1) {
+        throw new Error('Chamado não encontrado.');
+    }
+
+    const chamado = todos[index];
+
+    // Regra estrita: O que estiver como resolvido não permitir enviar por api!
+    if (chamado.status === 'finalizado') {
+        throw new Error(`O chamado ${chamado.protocolo} já está com status 'finalizado' (resolvido) e não pode ser reenviado para a API.`);
+    }
+
+    const resultadoEnvio = await despacharParaIntranet(chamado);
+    const agora = new Date().toISOString();
+
+    chamado.data_envio_intranet = agora;
+    chamado.intranet_ticket_id = resultadoEnvio.intranetTicketId;
+    chamado.intranet_status = 'ENVIADO';
+    chamado.intranet_resposta = resultadoEnvio.message;
+    chamado.intranet_erro = null;
+    // Ao receber o ok da Intranet, declara como concluído (finalizado) aqui no app
+    chamado.status = 'finalizado';
+    chamado.data_atualizacao = agora;
+
+    todos[index] = chamado;
+    writeTicketsSafe(todos);
+
+    if (db) {
+        try {
+            await db.collection('chamados').doc(id).set(chamado, { merge: true });
+        } catch (e) {
+            // ignore
+        }
+    }
+
+    // Auditoria
+    await auditService.registrarAcao({
+        tipo_processo: 'ENVIO_CHAMADO_INTRANET',
+        descricao: `Chamado ${chamado.protocolo} enviado com sucesso à Central de Chamados Intranet (ID: ${chamado.intranet_ticket_id || 'N/A'}) e concluído localmente.`,
+        usuario_email: usuarioEmail || chamado.usuario_email,
+        detalhes: {
+            id,
+            protocolo: chamado.protocolo,
+            intranet_ticket_id: chamado.intranet_ticket_id,
+            data_envio_intranet: chamado.data_envio_intranet
+        },
+        status: 'sucesso'
+    }, db);
+
+    return chamado;
+}
+
+// Enviar Chamados da Fila para a Intranet (com suporte a lote de IDs ou todos os pendentes)
+async function enviarFilaParaIntranet({ ids, usuario_email } = {}, db = null) {
+    const todos = readTicketsSafe();
+
+    // Filtra chamados alvo
+    let chamadosAlvo = [];
+    if (Array.isArray(ids) && ids.length > 0) {
+        chamadosAlvo = todos.filter(c => ids.includes(c.id));
+    } else {
+        // Enviar todos os chamados pendentes da fila (que não estão finalizados)
+        chamadosAlvo = todos.filter(c => c.status !== 'finalizado');
+    }
+
+    if (chamadosAlvo.length === 0) {
+        return {
+            success: true,
+            total: 0,
+            enviados: 0,
+            falhas: 0,
+            ignorados_resolvidos: 0,
+            mensagem: 'Nenhum chamado pendente encontrado para envio na fila.'
+        };
+    }
+
+    // Separar os já finalizados/resolvidos dos pendentes:
+    // Regra: "o que estiver como resolvido não permitir enviar por api"
+    const resolvidosIgnorados = chamadosAlvo.filter(c => c.status === 'finalizado');
+    const pendentesParaEnviar = chamadosAlvo.filter(c => c.status !== 'finalizado');
+
+    if (pendentesParaEnviar.length === 0) {
+        return {
+            success: false,
+            total: chamadosAlvo.length,
+            enviados: 0,
+            falhas: 0,
+            ignorados_resolvidos: resolvidosIgnorados.length,
+            mensagem: `Os ${resolvidosIgnorados.length} chamado(s) selecionado(s) já estão com status 'finalizado' (resolvidos). Regra: chamados resolvidos não podem ser enviados por API.`
+        };
+    }
+
+    let enviadosCount = 0;
+    let falhasCount = 0;
+    const detalhes = [];
+
+    for (const chamado of pendentesParaEnviar) {
+        try {
+            const res = await despacharParaIntranet(chamado);
+            const agora = new Date().toISOString();
+            chamado.data_envio_intranet = agora;
+            chamado.intranet_ticket_id = res.intranetTicketId;
+            chamado.intranet_status = 'ENVIADO';
+            chamado.intranet_resposta = res.message;
+            chamado.intranet_erro = null;
+            chamado.status = 'finalizado';
+            chamado.data_atualizacao = agora;
+            enviadosCount++;
+
+            detalhes.push({
+                id: chamado.id,
+                protocolo: chamado.protocolo,
+                sucesso: true,
+                intranetTicketId: res.intranetTicketId
+            });
+        } catch (err) {
+            chamado.intranet_status = 'ERRO_ENVIO';
+            chamado.intranet_erro = err.message;
+            chamado.data_atualizacao = new Date().toISOString();
+            falhasCount++;
+
+            detalhes.push({
+                id: chamado.id,
+                protocolo: chamado.protocolo,
+                sucesso: false,
+                erro: err.message
+            });
+        }
+    }
+
+    writeTicketsSafe(todos);
+
+    if (db) {
+        try {
+            const batch = db.batch();
+            for (const c of pendentesParaEnviar) {
+                const docRef = db.collection('chamados').doc(c.id);
+                batch.set(docRef, c, { merge: true });
+            }
+            await batch.commit();
+        } catch (e) {
+            console.warn('[ticketService] Erro ao sincronizar lote enviado no Firestore:', e.message);
+        }
+    }
+
+    // Auditoria
+    await auditService.registrarAcao({
+        tipo_processo: 'ENVIO_FILA_CHAMADOS_INTRANET',
+        descricao: `Envio de chamados em fila para Central de Chamados Intranet: ${enviadosCount} enviado(s) com sucesso, ${falhasCount} falha(s), ${resolvidosIgnorados.length} ignorado(s) por já estarem resolvidos.`,
+        usuario_email: usuario_email || 'Sistema',
+        detalhes: {
+            total_processados: pendentesParaEnviar.length,
+            enviados: enviadosCount,
+            falhas: falhasCount,
+            ignorados_resolvidos: resolvidosIgnorados.length,
+            detalhes
+        },
+        status: falhasCount === 0 ? 'sucesso' : 'parcial'
+    }, db);
+
+    return {
+        success: true,
+        total: pendentesParaEnviar.length,
+        enviados: enviadosCount,
+        falhas: falhasCount,
+        ignorados_resolvidos: resolvidosIgnorados.length,
+        detalhes,
+        mensagem: `${enviadosCount} chamado(s) enviado(s) com sucesso para a Central de Chamados Intranet e concluído(s) localmente.${resolvidosIgnorados.length > 0 ? ` (${resolvidosIgnorados.length} já resolvidos não foram reenviados).` : ''}${falhasCount > 0 ? ` (${falhasCount} com erro de conexão).` : ''}`
+    };
+}
+
 module.exports = {
     criarChamado,
     listarChamados,
@@ -431,5 +748,7 @@ module.exports = {
     alterarStatusEmLote,
     excluirChamado,
     excluirEmLote,
+    enviarChamadoIndividualParaIntranet,
+    enviarFilaParaIntranet,
     STATUS_VALIDOS
 };

@@ -1,5 +1,31 @@
 [
   {
+    "id": "aud_1792505445240_jsjkwo",
+    "data_hora": "2026-10-20T14:10:45.240Z",
+    "data_hora_formatada": "20/10/2026, 11:10:45",
+    "tipo_processo": "ENVIO_FILA_CHAMADOS_INTRANET",
+    "descricao": "Envio de chamados em fila para Central de Chamados Intranet: 1 enviado(s) com sucesso, 0 falha(s), 0 ignorado(s) por já estarem resolvidos.",
+    "usuario_email": "Sistema",
+    "usuario_nome": "Sistema",
+    "detalhes": {
+      "total_processados": 1,
+      "enviados": 1,
+      "falhas": 0,
+      "ignorados_resolvidos": 0,
+      "detalhes": [
+        {
+          "id": "chm_1791490927329_bpez90",
+          "protocolo": "CHM-20261008-3044",
+          "sucesso": true,
+          "intranetTicketId": "Y4JfOdSvCETBaCTyJCMI"
+        }
+      ]
+    },
+    "status": "sucesso",
+    "ip": "127.0.0.1",
+    "user_agent": ""
+  },
+  {
     "id": "aud_1791490927332_bgco5a",
     "data_hora": "2026-10-08T20:22:07.332Z",
     "data_hora_formatada": "08/10/2026, 17:22:07",
