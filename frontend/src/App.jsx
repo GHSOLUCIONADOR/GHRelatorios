@@ -16,6 +16,7 @@ import ConfigEmailsAdmin from './components/ConfigEmails/ConfigEmailsAdmin';
 import IdentidadeVisual from './components/IdentidadeVisual/IdentidadeVisual';
 import InstallPWA from './components/InstallPWA/InstallPWA';
 import ErrorBoundary from './components/ErrorBoundary/ErrorBoundary';
+import AssistenteVirtual from './components/AssistenteVirtual/AssistenteVirtual';
 import { initGlobalMonitor } from './services/monitorService';
 import { getBranding, DEFAULT_BRANDING } from './services/brandingService';
 import { cn } from './lib/utils';
@@ -111,6 +112,7 @@ function AppContent() {
   const menuItems = [
     {
       id: '/',
+      tourId: 'nav-print',
       label: 'Impressão Operacional',
       icon: Printer,
       show: hasAccess('print')
@@ -118,6 +120,7 @@ function AppContent() {
     // Seção Administração
     {
       id: '/admin',
+      tourId: 'nav-admin',
       label: 'Dashboard de Templates',
       icon: LayoutDashboard,
       show: hasAccess('admin'),
@@ -125,36 +128,42 @@ function AppContent() {
     },
     {
       id: '/editor',
+      tourId: 'nav-editor',
       label: 'Novo Modelo',
       icon: FilePlus,
       show: hasAccess('editor')
     },
     {
       id: '/conexoes',
+      tourId: 'nav-conexoes',
       label: 'Conexões ERP',
       icon: Cable,
       show: hasAccess('conexoes')
     },
     {
       id: '/categorias',
+      tourId: 'nav-categorias',
       label: 'Categorias',
       icon: FolderKanban,
       show: hasAccess('categorias')
     },
     {
       id: '/perfis',
+      tourId: 'nav-perfis',
       label: 'Perfis de Acesso',
       icon: ShieldCheck,
       show: hasAccess('perfis')
     },
     {
       id: '/usuarios',
+      tourId: 'nav-usuarios',
       label: 'Usuários',
       icon: Users,
       show: hasAccess('usuarios')
     },
     {
       id: '/identidade',
+      tourId: 'nav-branding',
       label: 'Identidade Visual',
       icon: Palette,
       show: hasAccess('branding')
@@ -162,6 +171,7 @@ function AppContent() {
     // Seção Monitoramento & TI
     {
       id: '/chamados',
+      tourId: 'nav-chamados',
       label: 'Chamados e TI',
       icon: LifeBuoy,
       show: hasAccess('chamados'),
@@ -169,12 +179,14 @@ function AppContent() {
     },
     {
       id: '/auditoria',
+      tourId: 'nav-auditoria',
       label: 'Auditoria & Indicadores',
       icon: Activity,
       show: hasAccess('auditoria')
     },
     {
       id: '/emails',
+      tourId: 'nav-emails',
       label: 'Configuração E-mails',
       icon: Mail,
       show: hasAccess('emails')
@@ -226,7 +238,7 @@ function AppContent() {
         </div>
 
         {/* Navegação Principal com menu-scrollbar */}
-        <nav className="flex-1 overflow-y-auto menu-scrollbar space-y-1 p-4">
+        <nav data-tour="sidebar-nav" className="flex-1 overflow-y-auto menu-scrollbar space-y-1 p-4">
           {visibleItems.map((item, index) => {
             const active = isActive(item.id);
             const showSectionHeader = item.section && (index === 0 || visibleItems[index - 1]?.section !== item.section);
@@ -243,6 +255,7 @@ function AppContent() {
                 )}
                 <Link
                   to={item.id}
+                  data-tour={item.tourId}
                   title={isCollapsed ? item.label : undefined}
                   className={cn(
                     "flex w-full items-center gap-3 rounded-xl px-4 py-3 text-sm transition-all duration-200 select-none",
@@ -270,6 +283,7 @@ function AppContent() {
 
           {/* Cartão do Usuário */}
           <div
+            data-tour="user-profile"
             className={cn(
               "flex items-center gap-3 px-2 py-2 rounded-xl transition-colors hover:bg-white/10 text-left text-white select-none",
               isCollapsed ? "justify-center px-0" : ""
@@ -424,7 +438,7 @@ function AppContent() {
         {/* =========================================================================
             3. ÁREA DE CONTEÚDO PRINCIPAL (bg-zinc-50 dark:bg-zinc-950)
             ========================================================================= */}
-        <main className="flex-1 overflow-y-auto bg-zinc-50 dark:bg-zinc-950 p-4 sm:p-6 lg:p-8">
+        <main data-tour="main-content" className="flex-1 overflow-y-auto bg-zinc-50 dark:bg-zinc-950 p-4 sm:p-6 lg:p-8">
           <ErrorBoundary>
             <Routes>
               {hasAccess('print') && <Route path="/" element={<PrintOperacional />} />}
@@ -444,6 +458,9 @@ function AppContent() {
           </ErrorBoundary>
         </main>
       </div>
+
+      {/* Assistente Virtual & Instruções Guiadas */}
+      <AssistenteVirtual currentUser={currentUser} userProfile={userProfile} />
     </div>
   );
 }
